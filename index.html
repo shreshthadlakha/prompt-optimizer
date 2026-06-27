@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Prompt Optimizer — Shreshth</title>
+  <meta name="description" content="Paste your raw ChatGPT or Claude prompt. Get back a leaner, sharper version with a line-by-line explanation of every change." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body, html { background: #09090B; color: #E1E1EE; font-family: 'Inter', system-ui, sans-serif; }
+    textarea { resize: none; font-family: 'JetBrains Mono', monospace; font-size: 12.5px; line-height: 1.75; }
+    textarea:focus { outline: none; }
+    textarea::placeholder { color: #3A3A4E; }
+    ::-webkit-scrollbar { width: 4px; height: 4px; }
+    ::-webkit-scrollbar-thumb { background: #2A2A36; border-radius: 2px; }
+    a { text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useMemo } = React;
+
+    const C = {
+      bg:'#09090B', surf:'#111114', surf2:'#18181C', bdr:'#252529',
+      acc:'#4AEF9F', accBg:'#0C271A', txt:'#E1E1EE', muted:'#525268',
+      err:'#EF4444', warn:'#F59E0B',
+    };
+
+    const estTok = (s) => Math.max(1, Math.ceil((s || '').trim().length / 4));
+
+    function analyzeRTFC(text) {
+      if (!text.trim()) return { role:false, task:false, format:false, constraints:false, score:0, missing:[] };
+      const role        = /\b(you are|act as|as a|you're a|take the role of)\b/i.test(text);
+      const task        = /\b(write|create|generate|analyze|summarize|list|compare|explain|review|rewrite|translate|design|draft|describe|evaluate|suggest|recommend|compose|craft|build|make)\b/i.test(text);
+      const format      = /\b(\d+\s*(word|paragraph|sentence|line|option)|bullet|numbered|list|table|in \d+|no more than|at least \d+|single paragraph|short|brief|concise)\b/i.test(text);
+      const constraints = /\b(do not|don't|avoid|never|only|must not|without|exclude|don't use|limit to|refrain)\b/i.test(text);
+      const score       = [role, task, format, constraints].filter(Boolean).length;
+      const missing     = [];
+      if (!role)        missing.push('Role');
+      if (!task)        missing.push('Task');
+      if (!format)      missing.push('Format');
+      if (!constraints) missing.push('Constraints');
+      return { role, task, format, constraints, score, missing };
+    }
+
+    function inferRole(text) {
+      const t = text.toLowerCase();
+      if (/email|newsletter|campaign|subject line/.test(t))                        return 'You are an email marketing specialist.';
+      if (/instagram|facebook|tiktok|social|caption|post|reel/.test(t))            return 'You are a social media copywriter.';
+      if (/shopify|product description|ecommerce|e-commerce|store|listing/.test(t)) return 'You are an e-commerce product copywriter.';
+      if (/blog|article|seo|meta|keyword/.test(t))                                 return 'You are a content marketing writer.';
+      if (/\bad\b|advertisement|headline|banner/.test(t))                          return 'You are a direct response copywriter.';
+      if (/code|function|script|program|api|debug/.test(t))                        return 'You are a senior software engineer.';
+      if (/analyze|analysis|data|report|metrics/.test(t))                          return 'You are a data analyst.';
+      if (/customer|support|reply|response|ticket/.test(t))                        return 'You are a customer success specialist.';
+      return null;
+    }
+
+    function optimize(rawText) {
+      let text = rawText;
+      const changes = [];
+      let id = 0;
+
+      const fillers = [
+        { re:/^(hey\s*(there|so|!)?|hi\s*(there)?|hello\s*(there)?|good (morning|afternoon|evening))[!,.]?\s*/i, label:'Greeting removed', reason:'Greetings add no instruction value to an AI prompt.' },
+        { re:/\s*(thanks[\s!.]*|thank you[\s!.]*|thanks so much[\s!.]*|appreciate it[\s!.]*|cheers[\s!.]*)\s*$/i, label:'Sign-off removed', reason:"AI models don't need social pleasantries." },
+        { re:/i (need you to |want you to )/gi, label:'Indirect phrasing removed', reason:'State the task directly.' },
+        { re:/could you (please |kindly )?/gi, label:'Politeness phrase removed', reason:'Direct instructions perform better than polite requests.' },
+        { re:/would you mind\s*/gi, label:'Politeness phrase removed', reason:'Direct instruction is clearer.' },
+        { re:/i was wondering if (you could |)/gi, label:'Indirect opener removed', reason:'Be direct — state the task.' },
+        { re:/\bcan you (help me |please |)?/gi, label:'Indirect opener removed', reason:'State the action directly.' },
+        { re:/\b(kind of|sort of)\b/gi, label:'Hedging removed', reason:'Hedging creates ambiguity.' },
+        { re:/\byou know\??\b/gi, label:'Filler phrase removed', reason:'No meaning for AI.' },
+        { re:/\b(i think|i feel like|i guess|i believe)\b/gi, label:'Opinion hedging removed', reason:'State requirements directly.' },
+        { re:/\bbasically\b/gi, label:'Filler word removed', reason:'No semantic value.' },
+        { re:/^so,?\s+/i, label:'Opening "So" removed', reason:'Conversational opener.' },
+        { re:/\bmaybe\b/gi, label:'"Maybe" removed', reason:"Either include the requirement or don't." },
+        { re:/\bjust\b/gi, label:'"Just" removed', reason:'State requirements with confidence.' },
+        { re:/\bplease\b/gi, label:'"Please" removed', reason:"Politeness doesn't improve AI outputs." },
+      ];
+
+      for (const { re, label, reason } of fillers) {
+        const match = text.match(re);
+        if (match && match[0].trim().length > 0) {
+          changes.push({ id:id++, icon:'✕', label, original:match[0].trim(), reason });
+          text = text.replace(re, ' ');
+        }
+      }
+
+      text = text.replace(/\s+/g, ' ').replace(/\s+([.!?,])/g, '$1').trim();
+
+      const vagueWords = [
+        { re:/\bsomething\b/i, suggestion:'specify the exact deliverable (e.g., "a 150-word product description")' },
+        { re:/\bengaging\b/i,  suggestion:'define how — storytelling, data, humor, or questions' },
+        { re:/\b(good|great|nice)\b/i, suggestion:'use specific quality descriptors: persuasive, concise, data-driven' },
+        { re:/\binteresting\b/i, suggestion:'specify what makes it interesting to your audience' },
+        { re:/\bcreative\b/i,  suggestion:'specify the creative direction or constraint' },
+        { re:/\bcontent\b/i,   suggestion:'name the type: email, caption, headline, paragraph' },
+        { re:/\b(etc\.|and so on)\b/i, suggestion:'list all items explicitly or remove' },
+        { re:/\bprofessional\b/i, suggestion:'specify the professional context or industry tone' },
+      ];
+
+      for (const { re, suggestion } of vagueWords) {
+        const match = text.match(re);
+        if (match) {
+          changes.push({ id:id++, icon:'⚠', label:`Vague word: "${match[0]}"`, original:match[0], reason:`Suggestion: ${suggestion}` });
+        }
+      }
+
+      const rtfc = analyzeRTFC(text);
+      let optimized = text;
+      const techniques = [];
+
+      if (changes.some(c => c.icon === '✕')) techniques.push('Filler Removed');
+      if (changes.some(c => c.icon === '⚠')) techniques.push('Vague Words Flagged');
+
+      if (!rtfc.role) {
+        const role = inferRole(text);
+        if (role) {
+          optimized = role + '\n\n' + optimized;
+          techniques.push('Role Added');
+          changes.push({ id:id++, icon:'+', label:'Role assigned', original:'(none)', reason:`Added "${role}" — role assignment improves output specificity.` });
+        } else {
+          changes.push({ id:id++, icon:'⚠', label:'Role missing — add one', original:'(none)', reason:'Add "You are a [role]" at the start.' });
+        }
+      } else {
+        techniques.push('Role Preserved');
+      }
+
+      if (!rtfc.format) {
+        optimized += '\n\n[Specify format: e.g., "2 short paragraphs, plain text, no bullet points"]';
+        techniques.push('Format Gap Flagged');
+        changes.push({ id:id++, icon:'⚠', label:'Format not specified', original:'(none)', reason:'Without format constraints, output length and structure are unpredictable.' });
+      }
+
+      if (!rtfc.constraints) {
+        optimized += '\n[Specify constraints: e.g., "No clichés. No generic phrases."]';
+        techniques.push('Constraint Gap Flagged');
+        changes.push({ id:id++, icon:'⚠', label:'Constraints not specified', original:'(none)', reason:"Constraints prevent common failure modes — output that's too long, too generic, or off-brand." });
+      }
+
+      optimized = optimized.split('\n').map(l => l.trim()).filter((l,i,a) => !(l===''&&(a[i-1]===''||i===0))).join('\n').trim();
+
+      const core       = optimized.replace(/\[Specify[^\]]*\]\n?/g, '').trim();
+      const tokBefore  = estTok(rawText);
+      const tokAfter   = estTok(core);
+      const reduction  = Math.max(0, Math.round((1 - tokAfter / tokBefore) * 100));
+
+      return { optimized, tokensBefore:tokBefore, tokensAfter:tokAfter, reduction, rtfc, changes, techniques:[...new Set(techniques)] };
+    }
+
+    const PRESETS = {
+      ecommerce: { label:'E-commerce',    prompt:`Hey so I need you to help me write something for our Shopify store. We sell handmade soy candles and we have a new collection called Winter Warmth. I want a product description that sounds luxurious but also friendly? Maybe around a paragraph or two? It should mention the scents and that they're eco-friendly. Thanks!` },
+      email:     { label:'Email Campaign', prompt:`Can you write a promotional email for our summer sale? We have 30% off everything in our store. The sale ends Sunday so there should be some urgency but not too pushy you know? I also need a subject line. Make it engaging and professional. Thanks so much!` },
+      social:    { label:'Social Media',   prompt:`Hey! I need some Instagram captions for our new skincare product launch. It's basically a vitamin C serum. Write something that would make people excited about it. Maybe 3 options? Kind of aspirational but also relatable. I guess keep it casual. Appreciate it!` },
+    };
+
+    function RTFCPanel({ data, label }) {
+      const items = [
+        { k:'role', letter:'R', name:'Role' },
+        { k:'task', letter:'T', name:'Task' },
+        { k:'format', letter:'F', name:'Format' },
+        { k:'constraints', letter:'C', name:'Constraints' },
+      ];
+      return (
+        <div style={{ background:C.surf, border:`1px solid ${C.bdr}`, borderRadius:10, padding:'12px 14px' }}>
+          <div style={{ fontSize:10, fontWeight:600, color:C.muted, letterSpacing:'0.12em', textTransform:'uppercase', marginBottom:10 }}>{label}</div>
+          <div style={{ display:'grid', gridTemplateColumns:'repeat(4,1fr)', gap:6 }}>
+            {items.map(({ k, letter, name }) => {
+              const ok = data[k];
+              return (
+                <div key={k} style={{ textAlign:'center', padding:'8px 4px', background:ok?C.accBg:C.surf2, border:`1px solid ${ok?'#2A5E40':C.bdr}`, borderRadius:7 }}>
+                  <div style={{ fontSize:15, fontWeight:700, color:ok?C.acc:C.muted }}>{letter}</div>
+                  <div style={{ fontSize:8, color:ok?C.acc:C.muted, marginTop:4, textTransform:'uppercase', letterSpacing:'0.08em' }}>{name}</div>
+                  <div style={{ fontSize:11, marginTop:3, color:ok?C.acc:C.err }}>{ok?'✓':'✗'}</div>
+                </div>
+              );
+            })}
+          </div>
+          <div style={{ fontSize:10, color:C.muted, marginTop:8, textAlign:'center' }}>
+            {data.score}/4 · {data.missing.length===0 ? 'Complete ✓' : `Missing: ${data.missing.join(', ')}`}
+          </div>
+        </div>
+      );
+    }
+
+    function App() {
+      const [input,  setInput]  = useState(PRESETS.ecommerce.prompt);
+      const [output, setOutput] = useState('');
+      const [status, setStatus] = useState('idle');
+      const [result, setResult] = useState(null);
+      const [preset, setPreset] = useState('ecommerce');
+      const [copied, setCopied] = useState(false);
+
+      const liveRTFC   = useMemo(() => analyzeRTFC(input), [input]);
+      const liveTokens = useMemo(() => estTok(input), [input]);
+
+      const handleOptimize = () => {
+        if (!input.trim()) return;
+        const r = optimize(input);
+        setResult(r); setOutput(r.optimized); setStatus('done');
+      };
+
+      const handlePreset = (key) => {
+        setPreset(key); setInput(PRESETS[key].prompt);
+        setStatus('idle'); setResult(null); setOutput('');
+      };
+
+      const handleCopy = () => {
+        navigator.clipboard.writeText(output).then(() => {
+          setCopied(true); setTimeout(() => setCopied(false), 2000);
+        });
+      };
+
+      const pct  = result?.reduction ?? 0;
+      const card = { background:C.surf, border:`1.5px solid ${C.bdr}`, borderRadius:10, padding:16 };
+
+      return (
+        <div style={{ minHeight:'100vh', background:C.bg, color:C.txt, fontFamily:"'Inter',system-ui,sans-serif", display:'flex', flexDirection:'column' }}>
+
+          <div style={{ height:58, padding:'0 28px', background:C.surf, borderBottom:`1px solid ${C.bdr}`, display:'flex', alignItems:'center', justifyContent:'space-between', flexShrink:0 }}>
+            <div style={{ display:'flex', alignItems:'center', gap:12 }}>
+              <div style={{ width:36, height:36, borderRadius:10, background:C.acc, display:'grid', placeItems:'center', fontWeight:700, fontSize:18, color:'#09090B' }}>✦</div>
+              <div>
+                <div style={{ fontWeight:700, fontSize:14, letterSpacing:'-0.3px' }}>Prompt Optimizer</div>
+                <div style={{ fontSize:11, color:C.muted, marginTop:1 }}>write less · get more · pay less</div>
+              </div>
+            </div>
+            <a href="https://digitalheroesco.com" target="_blank" rel="noopener noreferrer"
+              style={{ padding:'7px 15px', border:`1px solid ${C.acc}`, borderRadius:8, color:C.acc, fontSize:12, fontWeight:600, whiteSpace:'nowrap' }}>
+              Built for Digital Heroes
+            </a>
+          </div>
+
+          <div style={{ flex:1, padding:'20px 28px', display:'grid', gridTemplateColumns:'1fr 1fr', gap:16 }}>
+
+            <div style={{ display:'flex', flexDirection:'column', gap:12 }}>
+              <div style={{ display:'flex', gap:6, alignItems:'center', flexWrap:'wrap' }}>
+                <span style={{ fontSize:10, fontWeight:600, color:C.muted, letterSpacing:'0.1em', textTransform:'uppercase', whiteSpace:'nowrap', marginRight:4 }}>Try a sample:</span>
+                {Object.entries(PRESETS).map(([key, { label }]) => (
+                  <button key={key} onClick={() => handlePreset(key)}
+                    style={{ padding:'5px 13px', borderRadius:100, fontSize:11.5, fontWeight:600, border:`1px solid ${preset===key?C.acc:C.bdr}`, background:preset===key?C.accBg:'transparent', color:preset===key?C.acc:C.muted, cursor:'pointer', fontFamily:"'Inter',sans-serif", transition:'all 0.15s', whiteSpace:'nowrap' }}>
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+                <span style={{ fontSize:10, fontWeight:600, color:C.muted, letterSpacing:'0.12em', textTransform:'uppercase' }}>Your Prompt</span>
+                <span style={{ fontSize:11, color:C.muted, fontFamily:"'JetBrains Mono',monospace" }}>~{liveTokens.toLocaleString()} tokens</span>
+              </div>
+
+              <textarea value={input} onChange={e => { setInput(e.target.value); setStatus('idle'); setResult(null); setOutput(''); }}
+                placeholder={"Paste the prompt you'd send to ChatGPT or Claude..."} spellCheck={false}
+                style={{ ...card, flex:1, minHeight:280, color:C.txt }} />
+
+              <button onClick={handleOptimize} disabled={!input.trim()}
+                style={{ padding:'12px 20px', background:input.trim()?C.acc:C.surf2, color:input.trim()?'#09090B':C.muted, border:'none', borderRadius:9, fontSize:14, fontWeight:700, cursor:input.trim()?'pointer':'not-allowed', fontFamily:"'Inter',sans-serif", transition:'all 0.15s' }}>
+                {status==='done' ? 'Re-optimize →' : 'Optimize →'}
+              </button>
+
+              {result && result.techniques.length > 0 && (
+                <div style={{ display:'flex', flexWrap:'wrap', gap:6 }}>
+                  {result.techniques.map(t => (
+                    <span key={t} style={{ padding:'3px 10px', background:C.accBg, border:`1px solid #2A5E40`, borderRadius:100, fontSize:11, fontWeight:500, color:C.acc }}>{t}</span>
+                  ))}
+                </div>
+              )}
+
+              <RTFCPanel data={liveRTFC} label="Prompt Completeness (live)" />
+            </div>
+
+            <div style={{ display:'flex', flexDirection:'column', gap:12 }}>
+
+              <div style={{ ...card, padding:'14px 20px', display:'flex', alignItems:'center', gap:16, border:`1px solid ${C.bdr}` }}>
+                <div style={{ textAlign:'center', flex:1 }}>
+                  <div style={{ fontSize:26, fontWeight:700, fontFamily:"'JetBrains Mono',monospace", color:C.muted, letterSpacing:'-1.5px', lineHeight:1 }}>{(result?.tokensBefore ?? liveTokens).toLocaleString()}</div>
+                  <div style={{ fontSize:9, color:C.muted, marginTop:5, textTransform:'uppercase', letterSpacing:'0.1em' }}>tokens before</div>
+                </div>
+                <div style={{ color:C.muted, fontSize:16 }}>→</div>
+                <div style={{ textAlign:'center', flex:1 }}>
+                  <div style={{ fontSize:26, fontWeight:700, fontFamily:"'JetBrains Mono',monospace", color:result?C.acc:C.muted, letterSpacing:'-1.5px', lineHeight:1 }}>{result ? result.tokensAfter.toLocaleString() : '—'}</div>
+                  <div style={{ fontSize:9, color:C.muted, marginTop:5, textTransform:'uppercase', letterSpacing:'0.1em' }}>tokens after</div>
+                </div>
+                <div style={{ width:1, height:40, background:C.bdr, flexShrink:0 }} />
+                <div style={{ textAlign:'center', minWidth:72, flexShrink:0 }}>
+                  <div style={{ fontSize:30, fontWeight:800, color:pct>0?C.acc:C.muted, letterSpacing:'-2px', lineHeight:1 }}>{result ? (pct>0?`−${pct}%`:'~0%') : '—'}</div>
+                  <div style={{ fontSize:9, color:C.muted, marginTop:5, textTransform:'uppercase', letterSpacing:'0.1em' }}>filler saved</div>
+                </div>
+              </div>
+
+              <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+                <span style={{ fontSize:10, fontWeight:600, color:C.muted, letterSpacing:'0.12em', textTransform:'uppercase' }}>Optimized Prompt</span>
+                {output && <span style={{ fontSize:11, color:C.muted, fontFamily:"'JetBrains Mono',monospace" }}>~{estTok(output).toLocaleString()} tokens</span>}
+              </div>
+
+              <textarea value={output} onChange={e => setOutput(e.target.value)}
+                placeholder={"Click 'Optimize →' to see the improved prompt here.\nYou can edit before copying."} spellCheck={false}
+                style={{ ...card, flex:1, minHeight:200, color:output?C.acc:C.muted, border:`1.5px solid ${status==='done'?'#2A5E40':C.bdr}`, transition:'border-color 0.2s' }} />
+
+              <button onClick={handleCopy} disabled={!output}
+                style={{ padding:'10px 18px', background:copied?C.accBg:C.surf2, color:copied?C.acc:C.txt, border:`1px solid ${copied?C.acc:C.bdr}`, borderRadius:8, fontSize:13, fontWeight:600, cursor:output?'pointer':'not-allowed', opacity:output?1:0.4, fontFamily:"'Inter',sans-serif", transition:'all 0.15s' }}>
+                {copied ? '✓ Copied!' : 'Copy Optimized Prompt'}
+              </button>
+
+              {result && result.changes.length > 0 && (
+                <div style={{ background:C.surf, border:`1px solid ${C.bdr}`, borderRadius:10, padding:'14px 16px', maxHeight:280, overflow:'auto', flexShrink:0 }}>
+                  <div style={{ fontSize:10, fontWeight:600, color:C.muted, letterSpacing:'0.12em', textTransform:'uppercase', marginBottom:12 }}>Changes Made ({result.changes.length})</div>
+                  <div style={{ display:'flex', flexDirection:'column', gap:10 }}>
+                    {result.changes.map(ch => {
+                      const ic = ch.icon==='+' ? C.acc : ch.icon==='⚠' ? C.warn : C.err;
+                      const ib = ch.icon==='+' ? C.accBg : ch.icon==='⚠' ? '#2D2310' : '#2A0E0E';
+                      return (
+                        <div key={ch.id} style={{ display:'flex', gap:10, alignItems:'flex-start' }}>
+                          <div style={{ width:20, height:20, borderRadius:5, background:ib, border:`1px solid ${ic}`, display:'grid', placeItems:'center', fontSize:10, fontWeight:700, color:ic, flexShrink:0, marginTop:1 }}>{ch.icon}</div>
+                          <div style={{ flex:1, minWidth:0 }}>
+                            <div style={{ fontSize:12, fontWeight:600, color:C.txt, lineHeight:1.3 }}>{ch.label}</div>
+                            {ch.original && ch.original !== '(none)' && (
+                              <div style={{ fontSize:11, color:C.muted, fontFamily:"'JetBrains Mono',monospace", marginTop:3, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>"{ch.original}"</div>
+                            )}
+                            <div style={{ fontSize:11, color:C.muted, marginTop:3, lineHeight:1.5, fontStyle:'italic' }}>{ch.reason}</div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div style={{ padding:'13px 28px', borderTop:`1px solid ${C.bdr}`, background:C.surf, display:'flex', alignItems:'center', justifyContent:'space-between', flexShrink:0 }}>
+            <div style={{ display:'flex', alignItems:'center', gap:14 }}>
+              <span style={{ fontWeight:600, fontSize:13 }}>Shreshth Adlakha</span>
+              <div style={{ width:1, height:14, background:C.bdr }} />
+              <span style={{ color:C.muted, fontSize:13 }}>shreshthadlakha@gmail.com</span>
+            </div>
+            <span style={{ color:C.muted, fontSize:11, fontFamily:"'JetBrains Mono',monospace" }}>100% client-side · v1.0</span>
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
